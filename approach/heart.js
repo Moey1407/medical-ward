@@ -203,21 +203,37 @@ const HeartSim = (() => {
   /* ---------- audio: modelled heart sounds scheduled on the same clock ---------- */
   function Audio_() {
     let ctx = null, master = null, noise = null, on = false;
+    let an = null;
     function init() {
-      if (ctx) return; ctx = new (window.AudioContext || window.webkitAudioContext)();
-      master = ctx.createGain(); master.gain.value = .9;
-      const comp = ctx.createDynamicsCompressor(); master.connect(comp); comp.connect(ctx.destination);
+      if (ctx) return;
+      // iPhone: play through the media channel so the silent switch doesn't mute it
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+      try { const el = new Audio('data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA='); el.loop = false; el.play().catch(() => {}); } catch (e) {}
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      master = ctx.createGain(); master.gain.value = 1;
+      // small speakers can't play the 30–80 Hz of real heart sounds: add harmonics so the ear still hears the low note
+      const shaper = ctx.createWaveShaper(), curve = new Float32Array(1024);
+      for (let i = 0; i < 1024; i++) { const x = i / 511.5 - 1; curve[i] = Math.tanh(4 * x); }
+      shaper.curve = curve;
+      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 140;
+      const wet = ctx.createGain(); wet.gain.value = .55; const dry = ctx.createGain(); dry.gain.value = 1;
+      const out = ctx.createGain(); out.gain.value = 1.6;
+      master.connect(dry); master.connect(shaper); shaper.connect(hp); hp.connect(wet);
+      const comp = ctx.createDynamicsCompressor(); comp.threshold.value = -18; comp.ratio.value = 4;
+      dry.connect(out); wet.connect(out); out.connect(comp); comp.connect(ctx.destination);
+      an = ctx.createAnalyser(); an.fftSize = 1024; comp.connect(an);
       noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate); const d = noise.getChannelData(0);
-      let b = 0; for (let i = 0; i < d.length; i++) { b = .97 * b + (Math.random() * 2 - 1) * .3; d[i] = b; } // slightly pink
+      let b = 0; for (let i = 0; i < d.length; i++) { b = .9 * b + (Math.random() * 2 - 1) * .5; d[i] = b; }
     }
+    function level() { if (!an) return 0; const a = new Float32Array(an.fftSize); an.getFloatTimeDomainData(a); return Math.sqrt(a.reduce((p, v) => p + v * v, 0) / a.length); }
     function src(t, dur) { const s = ctx.createBufferSource(); s.buffer = noise; s.loop = true; s.start(t, Math.random() * 1.5); s.stop(t + dur + .05); return s; }
     function bp(f, Q) { const b = ctx.createBiquadFilter(); b.type = 'bandpass'; b.frequency.value = f; b.Q.value = Q; return b; }
     // a valve closing: a short damped low-frequency transient
     function thump(t, f, dur, gain) {
-      const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(f * 1.5, t); o.frequency.exponentialRampToValueAtTime(f, t + dur * .5);
-      const n = src(t, dur), b = bp(f * 1.4, 1.2), ga = ctx.createGain(), gb = ctx.createGain();
+      const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(f * 1.6, t); o.frequency.exponentialRampToValueAtTime(f, t + dur * .5);
+      const n = src(t, dur), b = bp(Math.max(110, f * 3), 1.1), ga = ctx.createGain(), gb = ctx.createGain();
       ga.gain.setValueAtTime(0, t); ga.gain.linearRampToValueAtTime(gain, t + .006); ga.gain.exponentialRampToValueAtTime(.001, t + dur);
-      gb.gain.setValueAtTime(0, t); gb.gain.linearRampToValueAtTime(gain * .5, t + .004); gb.gain.exponentialRampToValueAtTime(.001, t + dur * .8);
+      gb.gain.setValueAtTime(0, t); gb.gain.linearRampToValueAtTime(gain * .9, t + .004); gb.gain.exponentialRampToValueAtTime(.001, t + dur * .7);
       o.connect(ga); n.connect(b); b.connect(gb); ga.connect(master); gb.connect(master); o.start(t); o.stop(t + dur + .05);
     }
     // a murmur: band-limited turbulence with a shaped envelope
@@ -228,33 +244,34 @@ const HeartSim = (() => {
       ga.gain.setValueAtTime(0, t); ga.gain.setValueCurveAtTime(c, t + .001, dur);
     }
     return {
-      init, ctx: () => ctx, get on() { return on; }, set on(v) { on = v; if (v) { init(); ctx.resume(); } },
-      beat(sc, q, next, at) {
+      init, level, ctx: () => ctx, get on() { return on; }, set on(v) { on = v; if (v) { init(); ctx.resume(); } },
+      beat(sc, q, next, at, sp = 1) {
         if (!on || !ctx) return;
-        const T = s => at + s; // seconds from now
+        const T = s => at + s / sp; // sim seconds → audio clock
+        const k = 1 / sp, thumpS = (t, f, d, g) => thump(t, f, d * Math.min(k, 2.5), g), murS = (t, d, f, Q, g, sh) => murmur(t, d * k, f, Q, g, sh);
         const kind = lesionOf(sc); if (kind === 'none') return;
         const s1 = s1At(q), s2 = s2At(q), ns1 = next ? s1At(next) : s2 + .5;
         let g1 = kind === 'ms' ? 1.5 : 1, g2 = kind === 'as' ? .45 : .8;
         if (q.src === 'af') g1 *= q.amp;
         if (q.src === 'vt') g1 *= .5 + Math.random() * .8; // cannon variation
-        thump(T(s1 - q.t), 42, .11, .55 * g1); thump(T(s1 - q.t + .02), 55, .08, .3 * g1);
+        thumpS(T(s1 - q.t), 42, .11, .55 * g1); thumpS(T(s1 - q.t + .02), 55, .08, .3 * g1);
         const split = kind === 'asd' ? .045 : .02;
-        thump(T(s2 - q.t), 62, .07, .45 * g2); thump(T(s2 - q.t + split), 58, .06, .3 * g2);
+        thumpS(T(s2 - q.t), 62, .07, .45 * g2); thumpS(T(s2 - q.t + split), 58, .06, .3 * g2);
         const sys = s2 - s1, dia = ns1 - s2, o = s => T(s - q.t);
-        if (kind === 'as') murmur(o(s1 + .06), sys - .1, 260, 1.1, .35, x => Math.sin(Math.PI * x) ** 1.4);
-        if (kind === 'mr') murmur(o(s1 + .01), sys, 330, 1, .22, x => .85 + .15 * Math.sin(Math.PI * x));
-        if (kind === 'vsd') murmur(o(s1 + .01), sys, 230, 1.2, .34, x => .9 + .1 * Math.sin(Math.PI * x));
-        if (kind === 'asd') murmur(o(s1 + .08), sys * .6, 200, 1.3, .12, x => Math.sin(Math.PI * x));
-        if (kind === 'ar') murmur(o(s2 + .005), dia * .65, 480, 1.3, .2, x => (1 - x) ** 1.3);
-        if (kind === 'pda') { murmur(o(s1 + .04), sys - .02, 260, 1, .3, x => .3 + .7 * x); murmur(o(s2 - .02), dia - .06, 260, 1, .3, x => (1 - x) ** .9); }
+        if (kind === 'as') murS(o(s1 + .06), sys - .1, 260, 1.1, .35, x => Math.sin(Math.PI * x) ** 1.4);
+        if (kind === 'mr') murS(o(s1 + .01), sys, 330, 1, .22, x => .85 + .15 * Math.sin(Math.PI * x));
+        if (kind === 'vsd') murS(o(s1 + .01), sys, 230, 1.2, .34, x => .9 + .1 * Math.sin(Math.PI * x));
+        if (kind === 'asd') murS(o(s1 + .08), sys * .6, 200, 1.3, .12, x => Math.sin(Math.PI * x));
+        if (kind === 'ar') murS(o(s2 + .005), dia * .65, 480, 1.3, .2, x => (1 - x) ** 1.3);
+        if (kind === 'pda') { murS(o(s1 + .04), sys - .02, 260, 1, .3, x => .3 + .7 * x); murS(o(s2 - .02), dia - .06, 260, 1, .3, x => (1 - x) ** .9); }
         if (kind === 'ms') {
-          thump(o(s2 + .075), 260, .03, .28); // opening snap
-          murmur(o(s2 + .1), dia * .55, 70, .9, .55, x => (1 - x) * .8 + .2);
-          if (sc.rhythm === 'sinus') murmur(o(ns1 - .17), .16, 80, .9, .7, x => x ** 1.5);
+          thumpS(o(s2 + .075), 260, .03, .28); // opening snap
+          murS(o(s2 + .1), dia * .55, 70, .9, .55, x => (1 - x) * .8 + .2);
+          if (sc.rhythm === 'sinus') murS(o(ns1 - .17), .16, 80, .9, .7, x => x ** 1.5);
         }
-        if (kind === 's3') thump(o(s2 + .14), 32, .1, .45);
-        if (kind === 's4') thump(o(s1 - .1), 30, .08, .4);
-        if (kind === 'rub') { murmur(o(s1 - .12), .08, 700, .8, .25, x => Math.sin(Math.PI * x)); murmur(o(s1 + .08), .1, 700, .8, .3, x => Math.sin(Math.PI * x)); murmur(o(s2 + .08), .08, 700, .8, .22, x => Math.sin(Math.PI * x)); }
+        if (kind === 's3') thumpS(o(s2 + .14), 32, .1, .45);
+        if (kind === 's4') thumpS(o(s1 - .1), 30, .08, .4);
+        if (kind === 'rub') { murS(o(s1 - .12), .08, 700, .8, .25, x => Math.sin(Math.PI * x)); murS(o(s1 + .08), .1, 700, .8, .3, x => Math.sin(Math.PI * x)); murS(o(s2 + .08), .08, 700, .8, .22, x => Math.sin(Math.PI * x)); }
       },
     };
   }
@@ -301,29 +318,42 @@ const HeartSim = (() => {
 
   /* ---------- mount ---------- */
   function mount(host, sceneId = 'nsr', opts = {}) {
-    let sc = SCENES[sceneId] || SCENES.nsr, G = Gen(sc), t = 0, last = performance.now(), speed = .5, playing = true, raf = 0, lead = 'II', soundOn = false;
+    let sc = SCENES[sceneId] || SCENES.nsr, G = Gen(sc), t = 0, last = performance.now(), speed = .25, playing = true, raf = 0, lead = 'II', soundOn = false;
     const audio = Audio_(); let scheduled = new Set();
+    const IC = {
+      play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg>',
+      pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h4.5v16H6zM13.5 4H18v16h-4.5z" fill="currentColor"/></svg>',
+      step: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14l10-7zM16.5 5H19v14h-2.5z" fill="currentColor"/></svg>',
+      snd: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+      mute: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="M16 9l5 6M21 9l-5 6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+    };
+    const groups = [...new Set(Object.values(SCENES).map(s => s.group))], ids = Object.keys(SCENES);
+    const PH = [['P wave', 'P'], ['PR segment', 'PR'], ['QRS complex', 'QRS'], ['ST segment', 'ST'], ['T wave', 'T'], ['Diastole', 'Rest']];
     host.innerHTML = `
 <div class="hs">
+ <div class="hs-pickbar">
+  <button type="button" class="hs-arrow" data-dir="-1" aria-label="Previous">‹</button>
+  <label class="sr" for="hsSel">Choose what to show</label>
+  <select id="hsSel" class="hs-sel">${groups.map(g => `<optgroup label="${g}">${ids.filter(id => SCENES[id].group === g).map(id => `<option value="${id}">${SCENES[id].name}</option>`).join('')}</optgroup>`).join('')}</select>
+  <button type="button" class="hs-arrow" data-dir="1" aria-label="Next">›</button>
+ </div>
  <div class="hs-stage">
-  <div class="hs-left">${SVG}<div class="hs-legend"><span><i class="lg-rest"></i>Resting</span><span><i class="lg-front"></i>Depolarising front</span><span><i class="lg-dep"></i>Depolarised</span><span><i class="lg-inf"></i>Injured</span></div></div>
+  <div class="hs-left">${SVG}<div class="hs-legend"><span><i class="lg-rest"></i>Resting</span><span><i class="lg-front"></i>Impulse</span><span><i class="lg-dep"></i>Depolarised</span><span><i class="lg-inf"></i>Injured</span></div></div>
   <div class="hs-right">
-   <div class="hs-title"><h2 class="hs-name"></h2><p class="hs-cap"></p></div>
-   <div class="hs-strip"><canvas class="hs-ecg" aria-label="Live ECG"></canvas><div class="hs-leadlab">Lead <select class="hs-lead" aria-label="ECG lead">${ORDER.map(l => `<option${l === 'II' ? ' selected' : ''}>${l}</option>`).join('')}</select></div></div>
-   <div class="hs-strip ph"><canvas class="hs-ph" aria-label="Phonocardiogram"></canvas><div class="hs-leadlab">Heart sounds</div></div>
-   <div class="hs-phase" aria-live="polite"><b></b><span></span></div>
-   <div class="hs-ctl">
-    <button type="button" class="btn hs-play">Pause</button>
-    <div class="hs-speed" role="group" aria-label="Speed">${[.25, .5, 1].map(s => `<button type="button" class="btn sec" data-sp="${s}">${s}×</button>`).join('')}</div>
-    <button type="button" class="btn sec hs-snd" aria-pressed="false">Sound off</button>
-    <button type="button" class="btn sec hs-12">12-lead</button>
+   <div class="hs-bar" role="toolbar" aria-label="Playback">
+    <button type="button" class="hs-ib hs-play" aria-label="Pause">${IC.pause}</button>
+    <button type="button" class="hs-ib hs-step" aria-label="Next phase">${IC.step}<span>Next phase</span></button>
+    <div class="hs-seg" role="group" aria-label="Speed">${[[.1, 'Slowest'], [.25, 'Slow'], [1, 'Real time']].map(([v, l]) => `<button type="button" data-sp="${v}">${l}</button>`).join('')}</div>
+    <button type="button" class="hs-ib hs-snd" aria-pressed="false">${IC.mute}<span>Sound off</span></button>
    </div>
-   <p class="hs-note"></p>
+   <div class="hs-strip"><canvas class="hs-ecg" aria-label="Live ECG"></canvas><div class="hs-leadlab">Lead <select class="hs-lead" aria-label="ECG lead">${ORDER.map(l => `<option${l === 'II' ? ' selected' : ''}>${l}</option>`).join('')}</select></div><button type="button" class="hs-12" aria-pressed="false">12-lead</button></div>
+   <div class="hs-strip ph"><canvas class="hs-ph" aria-label="Heart sounds trace"></canvas><div class="hs-leadlab">Heart sounds <span class="hs-meter" aria-hidden="true"><i></i></span></div></div>
+   <ol class="hs-phases" aria-label="Phases of the cycle">${PH.map(([k, l]) => `<li><button type="button" data-ph="${k}">${l}</button></li>`).join('')}</ol>
+   <div class="hs-phase" aria-live="polite"><b></b><span></span></div>
   </div>
  </div>
  <div class="hs-twelve" hidden><canvas></canvas></div>
- <h3 class="hs-pick">Pick another</h3>
- <div class="hs-scenes" role="tablist" aria-label="Choose a rhythm or sound">${[...new Set(Object.values(SCENES).map(s => s.group))].map(gp => `<div class="hs-grp"><b>${gp}</b><div>${Object.entries(SCENES).filter(([, s]) => s.group === gp).map(([id, s]) => `<button type="button" class="hs-sc" data-sc="${id}">${s.name}</button>`).join('')}</div></div>`).join('')}</div>
+ <div class="hs-about"><h2 class="hs-name"></h2><p class="hs-cap"></p><p class="hs-note"></p></div>
 </div>`;
     const $ = s => host.querySelector(s);
     const cv = $('.hs-ecg'), cx = cv.getContext('2d'), pv = $('.hs-ph'), px = pv.getContext('2d');
@@ -338,30 +368,43 @@ const HeartSim = (() => {
       for (const c of [cv, pv]) { const r = c.getBoundingClientRect(), d = Math.min(2, devicePixelRatio || 1); c.width = r.width * d; c.height = r.height * d; c.getContext('2d').setTransform(d, 0, 0, d, 0, 0); }
     }
     function setScene(id) {
-      sc = SCENES[id]; G = Gen(sc); t = 0; scheduled = new Set(); sweepClear();
-      host.querySelectorAll('.hs-sc').forEach(b => b.setAttribute('aria-pressed', b.dataset.sc === id));
+      sc = SCENES[id]; G = Gen(sc); t = 0; scheduled = new Set(); sweepClear(); shownPh = null;
+      $('.hs-sel').value = id;
       $('.hs-name').textContent = sc.name; $('.hs-cap').textContent = sc.cap;
       inf.setAttribute('d', sc.infarct ? INFARCT[sc.infarct].d : '');
       defect.setAttribute('d', DEFECT[sc.lesion] || '');
       svg.classList.toggle('hs-mitral', sc.lesion === 'mitral'); svg.classList.toggle('hs-aortic', sc.lesion === 'aortic');
-      if (sc.infarct && !['II', 'III', 'aVF', 'I', 'aVL', 'V1', 'V2', 'V3', 'V4', 'V5', 'V6'].includes(lead)) lead = 'II';
       const best = {inf: 'III', ant: 'V2', lat: 'aVL', rbbb: 'V1', lbbb: 'V6', pe: 'III'}[sc.infarct || Object.keys(sc.mod)[0]];
-      lead = best || (sc.rhythm === 'flutter' ? 'II' : sc.rhythm === 'af' ? 'V1' : 'II'); $('.hs-lead').value = lead;
-      $('.hs-note').textContent = sc.group === 'Murmurs & heart sounds' ? 'Turn the sound on and use headphones: low-pitched sounds (S3, S4, the MS rumble) are hard to hear on phone speakers. Sounds are modelled from the real timing of each event; they line up exactly with the trace.' : '';
+      lead = best || (sc.rhythm === 'af' ? 'V1' : 'II'); $('.hs-lead').value = lead;
+      $('.hs-note').textContent = sc.group === 'Murmurs & heart sounds' ? 'Turn the sound on. Headphones help a lot: real heart sounds are very low-pitched, and phone speakers barely play them, so on a speaker you mostly hear the added harmonics. The sounds are modelled from the timing of each event, so they line up with the trace exactly.' : '';
+      host.querySelectorAll('[data-ph]').forEach(b => b.disabled = ['vf', 'asystole'].includes(sc.rhythm) || (b.dataset.ph.startsWith('P') && !['sinus', 'mobitz1', 'mobitz2'].includes(sc.rhythm)));
       if (!$('.hs-twelve').hidden) twelve();
       if (opts.onScene) opts.onScene(id);
     }
-    host.querySelectorAll('.hs-sc').forEach(b => b.onclick = () => setScene(b.dataset.sc));
+    $('.hs-sel').onchange = e => setScene(e.target.value);
+    host.querySelectorAll('.hs-arrow').forEach(b => b.onclick = () => { const i = ids.indexOf($('.hs-sel').value); setScene(ids[(i + +b.dataset.dir + ids.length) % ids.length]); });
     $('.hs-lead').onchange = e => { lead = e.target.value; sweepClear(); };
-    $('.hs-play').onclick = () => { playing = !playing; $('.hs-play').textContent = playing ? 'Pause' : 'Play'; last = performance.now(); };
-    host.querySelectorAll('[data-sp]').forEach(b => b.onclick = () => { speed = +b.dataset.sp; host.querySelectorAll('[data-sp]').forEach(x => x.setAttribute('aria-pressed', x === b)); scheduled = new Set(); });
+    const setPlay = p => { playing = p; const b = $('.hs-play'); b.innerHTML = p ? IC.pause : IC.play; b.setAttribute('aria-label', p ? 'Pause' : 'Play'); last = performance.now(); scheduled = new Set(); };
+    $('.hs-play').onclick = () => setPlay(!playing);
+    const setSpeed = v => { speed = v; host.querySelectorAll('[data-sp]').forEach(x => x.setAttribute('aria-pressed', +x.dataset.sp === v)); scheduled = new Set(); };
+    host.querySelectorAll('[data-sp]').forEach(b => b.onclick = () => setSpeed(+b.dataset.sp));
     $('.hs-snd').onclick = () => {
-      soundOn = !soundOn; audio.on = soundOn; $('.hs-snd').setAttribute('aria-pressed', soundOn); $('.hs-snd').textContent = soundOn ? 'Sound on' : 'Sound off';
-      if (soundOn && speed !== 1) { speed = 1; host.querySelectorAll('[data-sp]').forEach(x => x.setAttribute('aria-pressed', x.dataset.sp === '1')); }
+      soundOn = !soundOn; audio.on = soundOn; const b = $('.hs-snd'); b.setAttribute('aria-pressed', soundOn);
+      b.innerHTML = (soundOn ? IC.snd : IC.mute) + `<span>${soundOn ? 'Sound on' : 'Sound off'}</span>`;
+      if (soundOn && !playing) setPlay(true);
       scheduled = new Set();
     };
     $('.hs-12').onclick = () => { const w = $('.hs-twelve'); w.hidden = !w.hidden; $('.hs-12').setAttribute('aria-pressed', !w.hidden); if (!w.hidden) twelve(); };
-    host.querySelector(`[data-sp="${speed}"]`).setAttribute('aria-pressed', 'true');
+    // step: jump to the start of the next phase and hold there
+    function bounds() {
+      const out = [];
+      for (const q of G.V) { if (q.pr) out.push([q.t - q.pr, 'P wave'], [q.t - q.pr + .1, 'PR segment']); out.push([q.t, 'QRS complex'], [q.t + q.w, 'ST segment'], [q.t + q.qt - .16, 'T wave'], [q.t + q.qt, 'Diastole']); }
+      return out.sort((a, b) => a[0] - b[0]);
+    }
+    function jump(to) { G.more(to + 4); t = to + .002; setPlay(false); }
+    $('.hs-step').onclick = () => { G.more(t + 4); const nx = bounds().find(([x]) => x > t + .005); if (nx) jump(nx[0]); };
+    host.querySelectorAll('[data-ph]').forEach(b => b.onclick = () => { G.more(t + 4); const nx = bounds().find(([x, k]) => x > t + .005 && k === b.dataset.ph); if (nx) jump(nx[0]); });
+    setSpeed(speed);
 
     /* ECG sweep */
     let sweepX = 0, lastT = 0;
@@ -498,20 +541,27 @@ const HeartSim = (() => {
     };
 
     function scheduleSound() {
-      if (!soundOn || !audio.ctx() || speed !== 1 || !playing) return;
+      if (!soundOn || !audio.ctx() || !playing) return;
       const ac = audio.ctx();
       for (let i = 0; i < G.V.length; i++) {
-        const q = G.V[i]; const lead = q.t - t; // seconds until this beat
-        if (lead < -.02 || lead > .35 || scheduled.has(q.t)) continue;
-        scheduled.add(q.t); audio.beat(sc, q, G.V[i + 1], ac.currentTime + lead);
+        const q = G.V[i]; const ahead = (q.t - t) / speed; // real seconds until this beat
+        if (ahead < -.02 || ahead > .35 || scheduled.has(q.t)) continue;
+        scheduled.add(q.t); audio.beat(sc, q, G.V[i + 1], ac.currentTime + ahead, speed);
       }
     }
 
+    let shownPh = null; const meter = $('.hs-meter i');
     function frame(now) {
       const dt = Math.min(.1, (now - last) / 1000); last = now;
       if (playing) { t += dt * speed; G.more(t + 4); G.prune(t); }
       drawSweep(); paint(); scheduleSound();
-      const [ph, tx] = phase(sc, G, t); $('.hs-phase b').textContent = ph; $('.hs-phase span').textContent = tx;
+      const [ph, tx] = phase(sc, G, t);
+      if (ph !== shownPh) {
+        shownPh = ph; host.querySelectorAll('[data-ph]').forEach(b => b.classList.toggle('on', b.dataset.ph === ph));
+        if (playing && speed >= 1) { $('.hs-phase b').textContent = 'Real time'; $('.hs-phase span').textContent = 'Too fast to read along. Choose Slow, or tap Next phase to stop at each step.'; }
+        else { $('.hs-phase b').textContent = ph; $('.hs-phase span').textContent = tx; }
+      }
+      const lv = soundOn ? Math.min(1, audio.level() * 6) : 0; meter.style.transform = `scaleX(${lv})`;
       raf = requestAnimationFrame(frame);
     }
     size(); setScene(sceneId in SCENES ? sceneId : 'nsr'); raf = requestAnimationFrame(frame);

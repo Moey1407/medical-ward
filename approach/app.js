@@ -129,7 +129,7 @@
  <nav class="toc" aria-label="On this page">
   <a href="#pages">Her pages (${c.pages.length})</a><a href="#script">Illness script</a>${eye.length ? `<a href="#practice">Exam practice (${eye.reduce((a, k) => a + k.qs.length, 0)})</a>` : ''}
   ${heart.size ? `<div class="tocsim"><b>Tap on her pages</b>${[...heart].map(s => `<button type="button" class="chip sm" data-scene="${s}">${h(HeartSim.SCENES[s].name)}</button>`).join('')}</div>` : ''}
-  <a class="btn sec" href="../">Play it in Ward Round</a>
+  ${c.game.length ? `<a class="btn" href="../" data-play="${c.game.join(',')}">Play this patient in Ward Round</a><small class="muted">Opens the game with ${h(c.title)} already picked. Tap Begin, then Clock in.</small>` : ''}
  </nav>
  <div>
   <section id="pages" class="pages">${pagesHTML(c.pages, c.title)}</section>
@@ -138,6 +138,14 @@
  </div>
 </div>`;
     wireHot(app);
+    app.querySelectorAll('[data-play]').forEach(a => a.onclick = () => {
+      // hand the game its condition picks through the settings it already reads; nothing in the game changes
+      try {
+        const ids = a.dataset.play.split(','), o = JSON.parse(localStorage.getItem('wardround.opts') || '{}');
+        o.picks = ids; o.cats = [...new Set(ids.map(i => AX.gameCat[i]).filter(Boolean))]; o.onlyNew = false;
+        localStorage.setItem('wardround.opts', JSON.stringify(o));
+      } catch (e) {}
+    });
     app.querySelectorAll('.tocsim [data-scene]').forEach(b => b.onclick = () => openSim(b.dataset.scene));
     app.querySelectorAll('[data-run]').forEach(b => b.onclick = () => { const k = EYE1.find(x => x.id === b.dataset.run), box = b.closest('.practice'); box.innerHTML = '<div></div>'; Review.run(box.firstChild, k, k.qs, {noFocus: true}); });
   }
@@ -152,7 +160,7 @@
   }
 
   function heartPage(scene) {
-    app.innerHTML = `<div class="phead slim"><div class="wrap"><div class="crumb"><a href="#/">Approach</a> › Heart lab</div><h1>Heart lab</h1><p class="tagline">Pick a rhythm, block, infarct or murmur. Slow it down to watch the impulse travel; turn the sound on at 1× to hear it in time with the trace.</p></div></div><div class="wrap"><div id="labHost"></div><p class="muted credit">The ECG and sounds are generated from the textbook timing of each event (PR, QRS, QT, S1 at the start of systole, S2 at the end of the T wave), so they always line up. Ask your clinical skills tutor to let you hear the real thing on a patient too.</p></div>`;
+    app.innerHTML = `<div class="phead slim"><div class="wrap"><div class="crumb"><a href="#/">Approach</a> › Heart lab</div><h1>Heart lab</h1><p class="tagline">Pick a rhythm, block, infarct or murmur. Tap Next phase to stop at each step, or turn the sound on and listen along.</p></div></div><div class="wrap"><div id="labHost"></div><p class="muted credit">The ECG and sounds are generated from the textbook timing of each event (PR, QRS, QT, S1 at the start of systole, S2 at the end of the T wave), so they always line up. Ask your clinical skills tutor to let you hear the real thing on a patient too.</p></div>`;
     sim = HeartSim.mount($('#labHost'), scene, {onScene: id => history.replaceState(null, '', '#/heart/' + id)});
   }
   function notFound() { app.innerHTML = `<div class="wrap" style="padding:40px 0"><h1>Not found</h1><p><a href="#/">Back to the start</a></p></div>`; }
